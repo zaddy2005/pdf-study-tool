@@ -44,20 +44,43 @@ const groq = new Groq({ apiKey: process.env.GROQ_API_KEY });
 const MAX_CHARS = 80_000;                          // Groq fallback path only
 const USE_GROQ_FALLBACK = process.env.USE_GROQ_FALLBACK === 'true';
 
-// ── Gemini 2.0 Flash (PRIMARY LLM) ──
+// ── Gemini 2.5 Flash via OpenRouter (PRIMARY LLM) ──
+// Routed through OpenRouter to avoid the Google AI Studio pre-payment barrier.
+// Uses the same GEMINI_API_KEY env var — just set it to your OpenRouter key.
 // ~1M-token context window — a whole 100-page PDF fits in ONE call.
-// Lazy init so the server boots without the key (only /api/process errors).
-let _geminiModel = null;
-function getGeminiModel() {
-  if (_geminiModel) return _geminiModel;
-  if (!process.env.GEMINI_API_KEY) throw new Error('GEMINI_API_KEY not set.');
-  const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
-  _geminiModel = genAI.getGenerativeModel({
-    model: process.env.GEMINI_MODEL || 'gemini-2.0-flash',
-    systemInstruction:
-      'You are a focused study assistant. Extract only what matters for exams. Be concise.',
+async function callOpenRouter(text) {
+  if (!process.env.GEMINI_API_KEY) throw new Error('GEMINI_API_KEY (OpenRouter key) not set.');
+
+  const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+    method: 'POST',
+    headers: {
+      'Authorization': `Bearer ${process.env.GEMINI_API_KEY}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      model: 'google/gemini-2.5-flash:free',
+      messages: [
+        {
+          role: 'system',
+          content: 'You are a focused study assistant. Extract only what matters for exams. Be concise.',
+        },
+        {
+          role: 'user',
+          content: buildPrompt(text),
+        },
+      ],
+    }),
   });
-  return _geminiModel;
+
+  if (!res.ok) {
+    const body = await res.text();
+    const err = new Error(`OpenRouter ${res.status}: ${body.slice(0, 200)}`);
+    err.status = res.status;
+    throw err;
+  }
+
+  const data = await res.json();
+  return data.choices[0].message.content;
 }
 
 // ── Upstash Redis (distributed job store — survives serverless isolation) ──
@@ -158,13 +181,12 @@ function isRateError(err) {
   return s === 429 || /quota|rate limit|resource.?exhausted|too many/i.test(err?.message || '');
 }
 
-// Single Gemini call with exponential backoff + jitter (backstop to QStash retries).
+// Single OpenRouter call with exponential backoff + jitter (backstop to QStash retries).
 async function callGeminiWithRetry(text, maxRetries = 4) {
   let lastErr;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     try {
-      const result = await getGeminiModel().generateContent(buildPrompt(text));
-      return result.response.text();
+      return await callOpenRouter(text);
     } catch (err) {
       lastErr = err;
       if (isRateError(err) && attempt < maxRetries) {
