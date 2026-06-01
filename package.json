@@ -8,6 +8,9 @@
     "dev": "nodemon server.js"
   },
   "dependencies": {
+    "@google/generative-ai": "^0.24.1",
+    "@upstash/qstash": "^2.11.0",
+    "@upstash/redis": "^1.38.0",
     "dotenv": "^16.4.7",
     "express": "^4.19.2",
     "groq-sdk": "^0.9.0",

@@ -455,10 +455,9 @@
     else setError('Please drop a PDF file.');
   });
 
-  // Soft cap on extracted text length sent to the server. The server
-  // truncates again as defense-in-depth, but this keeps payloads small
-  // and well under Vercel's 4.5 MB platform body limit.
-  const MAX_TEXT_CHARS = 80_000;
+  // No client-side text cap: Gemini 2.0 Flash (~1M-token context) takes the
+  // whole document in one call. Plain extracted text stays well under
+  // Vercel's 4.5 MB request-body limit even for 100-page PDFs.
 
   function pickFile(f) {
     selectedFile = f;
@@ -527,6 +526,36 @@
     return { text: pageTexts.join('\n\n').trim(), pageCount: pdf.numPages };
   }
 
+  // ── Poll /api/status until the queued job finishes ──
+  async function pollStatus(jobId, intervalMs = 2000, timeoutMs = 5 * 60 * 1000) {
+    const start = Date.now();
+    while (true) {
+      if (Date.now() - start > timeoutMs) {
+        throw new Error('Timed out waiting for analysis. Please try again.');
+      }
+      const res = await fetch(`/api/status?jobId=${encodeURIComponent(jobId)}`);
+      const job = await res.json();
+
+      switch (job.status) {
+        case 'queued': {
+          const n = job.queuePosition;
+          setStatus(n ? `Analyzing… (you're #${n} in queue)` : 'Analyzing… (queued)');
+          break;
+        }
+        case 'processing':
+          setStatus('Analyzing your PDF…');
+          break;
+        case 'done':
+          return job.result;
+        case 'error':
+          throw new Error(job.error || 'Analysis failed.');
+        case 'not_found':
+          throw new Error('Job not found or expired. Please try again.');
+      }
+      await new Promise(r => setTimeout(r, intervalMs));
+    }
+  }
+
   async function run() {
     if (!selectedFile) return;
     clearError();
@@ -552,42 +581,23 @@
         throw new Error('No readable text in this PDF. It may be a scanned image with no text layer.');
       }
 
-      // 2. Truncate client-side to keep payloads small
-      let text = rawExtractedText;
-      let clientTruncated = false;
-      if (text.length > MAX_TEXT_CHARS) {
-        text = text.slice(0, MAX_TEXT_CHARS);
-        clientTruncated = true;
-      }
-
-      // 3. POST extracted text as JSON
-      setStatus('Analyzing with Groq…');
-      const res = await fetch('/api/analyze', {
+      // 2. Submit full text — server queues it and returns a jobId immediately
+      setStatus('Submitting…');
+      const submitRes = await fetch('/api/submit', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text, truncated: clientTruncated, pageCount }),
+        body: JSON.stringify({ text: rawExtractedText, pageCount }),
       });
+      const submitData = await submitRes.json();
+      if (!submitRes.ok) throw new Error(submitData.error || `Server error ${submitRes.status}`);
 
-      // Read as text first so we don't crash on non-JSON responses
-      // (e.g. Vercel platform errors, gateway timeouts, etc.)
-      const rawText = await res.text();
-      let data;
-      try {
-        data = JSON.parse(rawText);
-      } catch {
-        if (res.status === 413 || /entity too large/i.test(rawText)) {
-          throw new Error('Extracted text is too large. Try a smaller PDF or section.');
-        }
-        throw new Error(`Server returned ${res.status}: ${rawText.slice(0, 200)}`);
-      }
-
-      if (!res.ok) throw new Error(data.error || `Server error ${res.status}`);
+      // 3. Poll until the queued job is done (shows "you're #N in queue")
+      const result = await pollStatus(submitData.jobId);
 
       // Only count successful analyses against the limit.
       if (!isSubscribed()) incrementUsage();
 
-      render(data);
-      if (data.truncated) document.getElementById('trunc-warn').style.display = 'block';
+      render(result);
 
       // Typeset any LaTeX in the summary and questions.
       // Guard: MathJax loads async so it may not be ready on very fast responses.

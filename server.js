@@ -3,9 +3,13 @@ require('dotenv').config();
 const express = require('express');
 const Groq    = require('groq-sdk');
 const path    = require('path');
+const crypto  = require('crypto');
 const Stripe  = require('stripe');
 const multer  = require('multer');
 const { Resend } = require('resend');
+const { GoogleGenerativeAI } = require('@google/generative-ai');
+const { Redis } = require('@upstash/redis');
+const { Client: QStashClient, Receiver } = require('@upstash/qstash');
 
 // ── Multer — memory storage for contact form attachments ──
 const upload = multer({
@@ -37,7 +41,171 @@ const WEBHOOK_SECRET   = process.env.STRIPE_WEBHOOK_SECRET;     // whsec_xxx
 const APP_BASE_URL     = process.env.APP_BASE_URL || 'http://localhost:3000';
 
 const groq = new Groq({ apiKey: process.env.GROQ_API_KEY });
-const MAX_CHARS = 80_000;
+const MAX_CHARS = 80_000;                          // Groq fallback path only
+const USE_GROQ_FALLBACK = process.env.USE_GROQ_FALLBACK === 'true';
+
+// ── Gemini 2.0 Flash (PRIMARY LLM) ──
+// ~1M-token context window — a whole 100-page PDF fits in ONE call.
+// Lazy init so the server boots without the key (only /api/process errors).
+let _geminiModel = null;
+function getGeminiModel() {
+  if (_geminiModel) return _geminiModel;
+  if (!process.env.GEMINI_API_KEY) throw new Error('GEMINI_API_KEY not set.');
+  const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
+  _geminiModel = genAI.getGenerativeModel({
+    model: process.env.GEMINI_MODEL || 'gemini-2.0-flash',
+    systemInstruction:
+      'You are a focused study assistant. Extract only what matters for exams. Be concise.',
+  });
+  return _geminiModel;
+}
+
+// ── Upstash Redis (distributed job store — survives serverless isolation) ──
+let _redis = null;
+function getRedis() {
+  if (_redis) return _redis;
+  if (!process.env.UPSTASH_REDIS_REST_URL || !process.env.UPSTASH_REDIS_REST_TOKEN)
+    throw new Error('Upstash Redis env vars not set.');
+  _redis = new Redis({
+    url:   process.env.UPSTASH_REDIS_REST_URL,
+    token: process.env.UPSTASH_REDIS_REST_TOKEN,
+  });
+  return _redis;
+}
+
+// ── Upstash QStash (queue + flow control + automatic retries) ──
+let _qstash = null;
+function getQStash() {
+  if (_qstash) return _qstash;
+  if (!process.env.QSTASH_TOKEN) throw new Error('QSTASH_TOKEN not set.');
+  _qstash = new QStashClient({ token: process.env.QSTASH_TOKEN });
+  return _qstash;
+}
+let _qReceiver = null;
+function getQReceiver() {
+  if (_qReceiver) return _qReceiver;
+  _qReceiver = new Receiver({
+    currentSigningKey: process.env.QSTASH_CURRENT_SIGNING_KEY,
+    nextSigningKey:    process.env.QSTASH_NEXT_SIGNING_KEY,
+  });
+  return _qReceiver;
+}
+
+const LOCAL_DEV = process.env.LOCAL_DEV === 'true';   // inline-bypass QStash locally
+const JOB_TTL   = 3600;                               // job records expire after 1h
+const sleep     = ms => new Promise(r => setTimeout(r, ms));
+
+// ── Shared prompt + parser (identical output format to the Groq path) ──
+function buildPrompt(text) {
+  return (
+`Analyze this study material and respond using EXACTLY this format — no deviations:
+
+SUMMARY_START
+• [key concept]
+• [key concept]
+[8–12 bullets total, each a distinct important concept]
+SUMMARY_END
+
+QUESTIONS_START
+Q1: [exam question]
+A1: [clear answer]
+
+Q2: [exam question]
+A2: [clear answer]
+
+Q3: [exam question]
+A3: [clear answer]
+
+Q4: [exam question]
+A4: [clear answer]
+
+Q5: [exam question]
+A5: [clear answer]
+QUESTIONS_END
+
+Material:
+
+${text}`
+  );
+}
+
+function parseModelOutput(raw) {
+  const summaryBlock = (raw.match(/SUMMARY_START\s*([\s\S]*?)\s*SUMMARY_END/) || [])[1] || '';
+  const bullets = summaryBlock
+    .split('\n')
+    .map(l => l.replace(/^[•\-*]\s*/, '').trim())
+    .filter(Boolean);
+
+  const questionsBlock = (raw.match(/QUESTIONS_START\s*([\s\S]*?)\s*QUESTIONS_END/) || [])[1] || '';
+  const questions = [];
+  const rx = /Q(\d+):\s*([\s\S]*?)\nA\1:\s*([\s\S]*?)(?=\n\nQ\d+:|$)/g;
+  let m;
+  while ((m = rx.exec(questionsBlock)) !== null) {
+    questions.push({ q: m[2].trim(), a: m[3].trim() });
+  }
+  if (!questions.length) {
+    let cur = null;
+    for (const line of questionsBlock.split('\n').filter(Boolean)) {
+      if (/^Q\d+:/.test(line))            { cur = { q: line.replace(/^Q\d+:\s*/, ''), a: '' }; questions.push(cur); }
+      else if (/^A\d+:/.test(line) && cur){ cur.a = line.replace(/^A\d+:\s*/, ''); cur = null; }
+    }
+  }
+  return { bullets, questions };
+}
+
+function isRateError(err) {
+  const s = err?.status || err?.response?.status || err?.code;
+  return s === 429 || /quota|rate limit|resource.?exhausted|too many/i.test(err?.message || '');
+}
+
+// Single Gemini call with exponential backoff + jitter (backstop to QStash retries).
+async function callGeminiWithRetry(text, maxRetries = 4) {
+  let lastErr;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      const result = await getGeminiModel().generateContent(buildPrompt(text));
+      return result.response.text();
+    } catch (err) {
+      lastErr = err;
+      if (isRateError(err) && attempt < maxRetries) {
+        const wait = 1000 * 2 ** attempt + Math.random() * 500;   // 1s,2s,4s,8s (+jitter)
+        console.warn(`Gemini rate-limited — retry ${attempt + 1} in ${Math.round(wait)}ms`);
+        await sleep(wait);
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastErr;
+}
+
+// Core worker: one job = one Gemini call. Writes status/result to Redis.
+async function processJob(jobId) {
+  const redis = getRedis();
+  const text = await redis.get(`jobtext:${jobId}`);
+  if (text == null) {
+    await redis.set(`job:${jobId}`, { status: 'error', error: 'Job text missing or expired.' }, { ex: JOB_TTL });
+    await redis.lrem('queue:pending', 0, jobId);
+    return;
+  }
+
+  await redis.set(`job:${jobId}`, { status: 'processing' }, { ex: JOB_TTL });
+  await redis.lrem('queue:pending', 0, jobId);   // no longer "queued" once work starts
+
+  try {
+    const raw = await callGeminiWithRetry(String(text));
+    const result = parseModelOutput(raw);
+    await redis.set(`job:${jobId}`, { status: 'done', result }, { ex: JOB_TTL });
+  } catch (err) {
+    console.error(`Job ${jobId} failed:`, err?.message);
+    if (isRateError(err)) {
+      // Leave it retryable: keep status 'processing' and rethrow so QStash retries.
+      await redis.set(`job:${jobId}`, { status: 'processing', note: 'rate-limited, retrying' }, { ex: JOB_TTL });
+      throw err;
+    }
+    await redis.set(`job:${jobId}`, { status: 'error', error: err?.message || 'Analysis failed.' }, { ex: JOB_TTL });
+  }
+}
 
 // ── Resend (email) ──
 // Lazy init — server boots fine without RESEND_API_KEY; only /api/contact errors.
@@ -91,6 +259,37 @@ app.post(
     res.json({ received: true });
   }
 );
+
+// ──────────────────────────────────────────────────────────────
+// POST /api/process  — invoked by QStash (NOT the browser)
+// Raw body parser + QStash signature verification, so it MUST be
+// mounted before express.json() (same constraint as the webhook).
+// Does the single Gemini call for one job via processJob().
+// In LOCAL_DEV this route is unused — /api/submit calls processJob directly.
+// ──────────────────────────────────────────────────────────────
+app.post('/api/process', express.raw({ type: '*/*' }), async (req, res) => {
+  try {
+    const bodyStr = Buffer.isBuffer(req.body) ? req.body.toString('utf8') : '';
+
+    if (!LOCAL_DEV) {
+      const valid = await getQReceiver().verify({
+        signature: req.headers['upstash-signature'],
+        body: bodyStr,
+      });
+      if (!valid) return res.status(401).json({ error: 'Invalid QStash signature' });
+    }
+
+    const { jobId } = JSON.parse(bodyStr || '{}');
+    if (!jobId) return res.status(400).json({ error: 'Missing jobId' });
+
+    await processJob(jobId);
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('process error:', err?.message);
+    // Non-2xx tells QStash to retry (its retry policy is the outer backstop).
+    res.status(500).json({ error: err?.message || 'Processing failed.' });
+  }
+});
 
 // ── JSON body parser for everything else (after webhook) ──
 // Raised to 5 MB because /api/analyze now receives extracted PDF text
@@ -212,16 +411,82 @@ function esc(str) {
 }
 
 // ──────────────────────────────────────────────────────────────
-// POST /api/analyze
+// POST /api/submit  — browser calls this
+// Body: { text: string, pageCount?: number }
+// Stores the job in Redis, enqueues it on QStash, returns jobId
+// IMMEDIATELY (no waiting). The browser then polls /api/status.
+// ──────────────────────────────────────────────────────────────
+app.post('/api/submit', async (req, res) => {
+  try {
+    const text = (req.body?.text || '').trim();
+    const pageCount = req.body?.pageCount ?? null;
+
+    if (!text) {
+      return res.status(422).json({
+        error: 'No readable text found in this PDF. It may be a scanned image with no text layer.',
+      });
+    }
+
+    const redis = getRedis();
+    const jobId = crypto.randomUUID();
+
+    // Store the full text separately so status polls don't drag it around.
+    await redis.set(`jobtext:${jobId}`, text, { ex: JOB_TTL });
+    await redis.set(`job:${jobId}`, { status: 'queued', pageCount, createdAt: Date.now() }, { ex: JOB_TTL });
+    await redis.rpush('queue:pending', jobId);
+
+    if (LOCAL_DEV) {
+      // QStash can't reach localhost — process inline, fire-and-forget,
+      // so we still return the jobId immediately like production.
+      processJob(jobId).catch(e => console.error('inline processJob error:', e?.message));
+    } else {
+      await getQStash().publishJSON({
+        url: `${APP_BASE_URL}/api/process`,
+        body: { jobId },
+        retries: 3,                                   // QStash auto-retry on non-2xx
+        flowControl: { key: 'gemini-free', parallelism: 1 },  // serialize → stay under Gemini free-tier RPM
+      });
+    }
+
+    res.json({ jobId });
+  } catch (err) {
+    console.error('submit error:', err?.message);
+    res.status(500).json({ error: err?.message || 'Failed to queue analysis.' });
+  }
+});
+
+// ──────────────────────────────────────────────────────────────
+// GET /api/status?jobId=…  — browser polls this every ~2s
+// Returns { status: queued|processing|done|error, queuePosition?, result?, error? }
+// ──────────────────────────────────────────────────────────────
+app.get('/api/status', async (req, res) => {
+  try {
+    const { jobId } = req.query;
+    if (!jobId) return res.status(400).json({ error: 'Missing jobId' });
+
+    const job = await getRedis().get(`job:${jobId}`);
+    if (!job) return res.json({ status: 'not_found' });
+
+    if (job.status === 'queued') {
+      const pos = await getRedis().lpos('queue:pending', jobId);
+      job.queuePosition = (pos === null || pos === undefined) ? null : pos + 1;
+    }
+    res.json(job);
+  } catch (err) {
+    console.error('status error:', err?.message);
+    res.status(500).json({ error: err?.message || 'Status check failed.' });
+  }
+});
+
+// ──────────────────────────────────────────────────────────────
+// POST /api/analyze  — LEGACY Groq path, now a fallback only.
+// Kept behind USE_GROQ_FALLBACK; the browser no longer calls this.
 // Body: { text: string, truncated?: boolean, pageCount?: number }
-//
-// Client now extracts the PDF text in-browser via pdf.js and sends
-// the extracted text as JSON. This removes the binary upload entirely
-// — no multer, no pdf-parse, no Vercel 4.5 MB platform ceiling on
-// the actual PDF file. Plain text payloads are ~10–50x smaller than
-// the binary they came from.
 // ──────────────────────────────────────────────────────────────
 app.post('/api/analyze', async (req, res) => {
+  if (!USE_GROQ_FALLBACK) {
+    return res.status(410).json({ error: 'This endpoint is disabled. Use /api/submit (Gemini).' });
+  }
   try {
     let text = (req.body?.text || '').trim();
     const clientTruncated = !!req.body?.truncated;
