@@ -39,6 +39,65 @@ const APP_BASE_URL     = process.env.APP_BASE_URL || 'http://localhost:3000';
 const groq = new Groq({ apiKey: process.env.GROQ_API_KEY });
 const MAX_CHARS = 80_000;
 
+const SYSTEM_PROMPT =
+  'You are a focused study assistant. Extract only what matters for exams. Be concise.';
+
+// ── Language hint ───────────────────────────────────────────────
+// Cheap, dependency-free heuristic. Only ever a *hint* — it exists to
+// bucket the chars/token measurements below by language, because German
+// tokenises to more tokens per character than English and a single blended
+// average would hide that.
+function detectLanguageHint(sample) {
+  const s = ' ' + sample.slice(0, 4000).toLowerCase() + ' ';
+  const count = words => words.reduce((n, w) => n + (s.split(' ' + w + ' ').length - 1), 0);
+
+  const de = count(['der','die','das','und','nicht','ist','ein','eine','mit','für','auch','werden','sich','von','dem','den']);
+  const en = count(['the','and','of','to','in','is','are','that','for','with','this','from','as','be']);
+  const umlauts = (s.match(/[äöüß]/g) || []).length;
+
+  const deScore = de + umlauts * 2;
+  if (deScore >= en * 1.5 && deScore > 5) return 'de';
+  if (en >= deScore * 1.5 && en > 5) return 'en';
+  return 'unknown';
+}
+
+// ── Token-usage telemetry ───────────────────────────────────────
+// Groq returns exact token counts on every successful response, so each
+// real request is a free chars/token measurement — no offline tokenizer
+// needed. Logs COUNTS ONLY; never document content.
+//
+// charsPerToken here covers the whole prompt (system + instructions +
+// document). The fixed overhead is ~0.6% of a full-size request, so this
+// is effectively the document ratio; docCharsPerPromptToken is included
+// as the deliberately conservative lower bound.
+function logTokenUsage({ completion, docText, userPrompt, truncated }) {
+  try {
+    const u = completion?.usage;
+    if (!u) { console.log('[usage] no usage object on response'); return; }
+
+    const promptChars = SYSTEM_PROMPT.length + userPrompt.length;
+    const docChars    = docText.length;
+
+    console.log(JSON.stringify({
+      tag: 'usage',
+      model: 'llama-3.3-70b-versatile',
+      lang: detectLanguageHint(docText),
+      docChars,
+      promptChars,
+      promptTokens:     u.prompt_tokens     ?? null,
+      completionTokens: u.completion_tokens ?? null,
+      totalTokens:      u.total_tokens      ?? null,
+      charsPerToken:            u.prompt_tokens ? +(promptChars / u.prompt_tokens).toFixed(3) : null,
+      docCharsPerPromptToken:   u.prompt_tokens ? +(docChars    / u.prompt_tokens).toFixed(3) : null,
+      truncated: !!truncated,
+      tpmCeiling: 12_000,
+      headroom: u.total_tokens ? 12_000 - u.total_tokens : null,
+    }));
+  } catch (err) {
+    console.log('[usage] logging failed:', err.message);
+  }
+}
+
 // ── Resend (email) ──
 // Lazy init — server boots fine without RESEND_API_KEY; only /api/contact errors.
 let _resend = null;
@@ -238,16 +297,7 @@ app.post('/api/analyze', async (req, res) => {
     const truncated = clientTruncated || serverTruncated;
 
     // Call Groq
-    const completion = await groq.chat.completions.create({
-      model: 'llama-3.3-70b-versatile',
-      messages: [
-        {
-          role: 'system',
-          content: 'You are a focused study assistant. Extract only what matters for exams. Be concise.',
-        },
-        {
-          role: 'user',
-          content:
+    const userPrompt =
 `Analyze this study material and respond using EXACTLY this format — no deviations:
 
 SUMMARY_START
@@ -275,10 +325,17 @@ QUESTIONS_END
 
 Material:
 
-${text}`,
-        },
+${text}`;
+
+    const completion = await groq.chat.completions.create({
+      model: 'llama-3.3-70b-versatile',
+      messages: [
+        { role: 'system', content: SYSTEM_PROMPT },
+        { role: 'user',   content: userPrompt },
       ],
     });
+
+    logTokenUsage({ completion, docText: text, userPrompt, truncated });
 
     const raw = completion.choices[0].message.content;
 
