@@ -42,6 +42,20 @@ const MAX_CHARS = 80_000;
 const SYSTEM_PROMPT =
   'You are a focused study assistant. Extract only what matters for exams. Be concise.';
 
+// Explicit output reservation. Previously unset, which left the reservation
+// under the 12,000 TPM ceiling at whatever the API defaults to — undefined
+// behaviour on the one limit that actually binds this product.
+//
+// Why generous rather than tight: the parser requires SUMMARY_END and
+// QUESTIONS_END markers, so an under-reserved completion is cut off mid-output,
+// fails to parse, and returns NOTHING to the user. Over-reserving only shortens
+// the longest analysable document. The failure modes are not symmetric, so the
+// error is deliberately taken on the safe side.
+//
+// 2,000 against the 12,000 ceiling still leaves ~8,600 tokens of document text.
+// Revisit once the usage telemetry above shows real completion lengths.
+const MAX_COMPLETION_TOKENS = 2000;
+
 // ── Language hint ───────────────────────────────────────────────
 // Cheap, dependency-free heuristic. Only ever a *hint* — it exists to
 // bucket the chars/token measurements below by language, because German
@@ -91,6 +105,10 @@ function logTokenUsage({ completion, docText, userPrompt, truncated }) {
       docCharsPerPromptToken:   u.prompt_tokens ? +(docChars    / u.prompt_tokens).toFixed(3) : null,
       truncated: !!truncated,
       tpmCeiling: 12_000,
+      maxTokensReserved: MAX_COMPLETION_TOKENS,
+      // headroom uses ACTUAL total usage. Comparing it against the reservation
+      // is what settles whether the pre-flight size check counts reserved
+      // output on top of input, or input alone.
       headroom: u.total_tokens ? 12_000 - u.total_tokens : null,
     }));
   } catch (err) {
@@ -329,6 +347,7 @@ ${text}`;
 
     const completion = await groq.chat.completions.create({
       model: 'llama-3.3-70b-versatile',
+      max_tokens: MAX_COMPLETION_TOKENS,
       messages: [
         { role: 'system', content: SYSTEM_PROMPT },
         { role: 'user',   content: userPrompt },
